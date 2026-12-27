@@ -16,6 +16,7 @@ pub enum Event {
     /// Clipboard contents read for sending to a peer.
     ClipboardRead { to: String, tag: Tag, entries: Entries },
     /// Hyprland's monitors changed.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Monitors,
     /// Something in the config directory changed.
     ConfigChanged,

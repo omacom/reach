@@ -1,0 +1,148 @@
+name: macOS
+
+on:
+  pull_request:
+    branches: [master, main]
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Lint and test
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build and verify ad-hoc Reach.app and DMG
+        env:
+          OUT_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          bash -n packaging/macos/build-app.sh
+          bash -n packaging/macos/build-dmg.sh
+          plutil -lint packaging/macos/Info.plist packaging/macos/org.omarchy.reach.plist
+          packaging/macos/build-dmg.sh
+          dmg=$(ls "${OUT_DIR}"/Reach-*-macos-arm64.dmg | head -n1)
+          shasum -a 256 "${dmg}" | awk '{print $1}' > "${dmg}.sha256"
+          hdiutil verify "${dmg}"
+
+      - name: Upload ad-hoc DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: reach-macos-arm64
+          path: |
+            ${{ runner.temp }}/dist/Reach-*-macos-arm64.dmg
+            ${{ runner.temp }}/dist/Reach-*-macos-arm64.dmg.sha256
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Configure Apple Developer ID signing and notarization
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CODESIGN_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in MACOS_CERT_P12_BASE64 MACOS_CERT_PASSWORD MACOS_CODESIGN_IDENTITY APPLE_ID APPLE_TEAM_ID APPLE_APP_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("${var}")
+            fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "error: refusing to publish an unnotarized release DMG; missing required repository secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+          keychain_path="${RUNNER_TEMP}/reach-signing.keychain-db"
+          cert_path="${RUNNER_TEMP}/reach-signing.p12"
+          keychain_pass="$(openssl rand -hex 24)"
+
+          printf '%s' "${MACOS_CERT_P12_BASE64}" | base64 --decode > "${cert_path}"
+          security create-keychain -p "${keychain_pass}" "${keychain_path}"
+          security set-keychain-settings -lut 21600 "${keychain_path}"
+          security unlock-keychain -p "${keychain_pass}" "${keychain_path}"
+          security import "${cert_path}" -P "${MACOS_CERT_PASSWORD}" -A -t cert -f pkcs12 -k "${keychain_path}"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${keychain_pass}" "${keychain_path}"
+          security list-keychains -d user -s "${keychain_path}" login.keychain-db
+          rm -f "${cert_path}"
+
+          xcrun notarytool store-credentials "reach-notary" \
+            --apple-id "${APPLE_ID}" \
+            --team-id "${APPLE_TEAM_ID}" \
+            --password "${APPLE_APP_PASSWORD}" \
+            --keychain "${keychain_path}"
+
+          echo "CODESIGN_IDENTITY=${MACOS_CODESIGN_IDENTITY}" >> "${GITHUB_ENV}"
+          echo "SIGNING_KEYCHAIN=${keychain_path}" >> "${GITHUB_ENV}"
+          echo "NOTARY_PROFILE=reach-notary" >> "${GITHUB_ENV}"
+
+      - name: Build release Reach.app and DMG
+        env:
+          OUT_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          packaging/macos/build-dmg.sh
+          dmg=$(ls "${OUT_DIR}"/Reach-*-macos-arm64.dmg | head -n1)
+          shasum -a 256 "${dmg}" | awk '{print $1}' > "${dmg}.sha256"
+          hdiutil verify "${dmg}"
+
+      - name: Clean up temporary signing keychain
+        if: always()
+        run: |
+          set -euo pipefail
+          rm -f "${RUNNER_TEMP}/reach-signing.p12"
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "${SIGNING_KEYCHAIN}" || true
+          fi
+
+      - name: Attach DMG to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT_DIR: ${{ runner.temp }}/dist
+        run: |
+          set -euo pipefail
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --title "${GITHUB_REF_NAME}" --generate-notes
+          fi
+          gh release upload "${GITHUB_REF_NAME}" \
+            "${OUT_DIR}"/Reach-*-macos-arm64.dmg \
+            "${OUT_DIR}"/Reach-*-macos-arm64.dmg.sha256 \
+            --clobber

@@ -1,6 +1,8 @@
 //! Clipboard helpers: which formats to carry across, and moving bytes
 //! through the pipes Wayland hands us.
 
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;

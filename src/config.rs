@@ -174,6 +174,7 @@ pub fn save_arrangement(path: &Path, arrangement: &Arrangement, mode: Save) -> R
     flock(&lock, wait).map_err(|e| fail(&e))?;
 
     if mode == Save::IfNewer && !arrangement.supersedes(&read(path)?) {
+        let _ = flock(&lock, FlockOperation::Unlock);
         return Ok(false);
     }
     let mut out = String::from("# Reach: your machines from left to right, by SSH host key. Set from the Circle panel\n");
@@ -185,6 +186,7 @@ pub fn save_arrangement(path: &Path, arrangement: &Arrangement, mode: Save) -> R
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
+    let _ = flock(&lock, FlockOperation::Unlock);
     written.map(|_| true).map_err(|e| fail(&e))
 }
 

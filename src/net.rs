@@ -167,7 +167,14 @@ fn dial_loop(inner: Arc<Inner>, woken: Receiver<()>) {
     loop {
         let (me, peers) = {
             let config = inner.config.lock().unwrap();
-            (config.layout.me.clone(), config.peers().map(str::to_string).collect::<Vec<_>>())
+            let mut peers: Vec<String> = config.peers().map(str::to_string).collect();
+            if peers.is_empty()
+                && inner.carrier.dial_unarranged()
+                && let Some(ring) = inner.carrier.ring()
+            {
+                peers = ring.machines.into_iter().map(|m| m.key).collect();
+            }
+            (config.layout.me.clone(), peers)
         };
         let now = Instant::now();
         let connected: HashSet<String> = inner.links.lock().unwrap().keys().cloned().collect();
@@ -178,7 +185,7 @@ fn dial_loop(inner: Arc<Inner>, woken: Receiver<()>) {
                 continue;
             }
             let since = *unconnected_since.entry(peer.clone()).or_insert(now);
-            if me > peer && now.duration_since(since) < HEAD_START {
+            if me > peer && now.duration_since(since) < inner.carrier.head_start() {
                 continue;
             }
             let retry_every = inner.carrier.retry_every();
@@ -523,6 +530,120 @@ mod tests {
         wait_for(&rx, |e| matches!(e, Event::PeerUp(_)));
         assert!((0..1_000_000).any(|_| !net.send("key-laptop", Msg::Frame)), "the queue keeps growing");
         wait_for(&rx, |e| matches!(e, Event::PeerDown(_)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn small_clipboard_uses_session_link_and_large_clipboard_never_blocks_input_when_dial_fails() {
+        struct UnreachableDial {
+            dir: PathBuf,
+            me: &'static str,
+            others: &'static [&'static str],
+        }
+        impl Carrier for UnreachableDial {
+            fn ring(&self) -> Option<Ring> {
+                ring(self.me, self.others)
+            }
+            fn listen(&self) -> io::Result<UnixListener> {
+                UnixListener::bind(self.dir.join(self.me))
+            }
+            fn connect(&self, _machine: &str) -> io::Result<Tunnel> {
+                Err(io::Error::new(io::ErrorKind::ConnectionRefused, "sshd disabled"))
+            }
+            fn retry_every(&self) -> Duration {
+                Duration::from_secs(60)
+            }
+        }
+
+        let dir = dir("clip-small-only");
+        let (tx_a, rx_a) = events::channel().unwrap();
+        let config_a = Config::new(
+            Arrangement::new(vec!["key-a".into(), "key-b".into()]),
+            ring("a", &["b"]),
+        );
+        let a = Net::start(
+            config_a,
+            tx_a,
+            UnreachableDial { dir: dir.clone(), me: "a", others: &["b"] },
+        )
+        .unwrap();
+
+        // Peer b dials into a (like macOS with sshd off dialing into Omarchy).
+        let (_b, rx_b) = start(&dir, "b", &["a"], &["a", "b"]);
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+
+        // Clipboards <= SMALL (64 KiB) travel over the existing bidirectional session link.
+        let small_entries = crate::proto::Entries::new(vec![("text/plain;charset=utf-8".to_string(), vec![b'a'; 1024])]);
+        a.send_clipboard(
+            "key-b",
+            Msg::Clipboard { origin: "a".into(), seq: 7, entries: small_entries.clone() },
+            1024,
+        );
+        let got = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Clipboard { .. })));
+        assert!(matches!(got, Event::Net(from, Msg::Clipboard { seq: 7, entries: e, .. }) if from == "key-a" && e == small_entries));
+
+        // Clipboards > SMALL (64 KiB) never fall back onto the interactive input stream
+        // when dedicated SSH dial fails, so key releases are never delayed.
+        let big_size = crate::clip::SMALL + 4096;
+        let big_entries = crate::proto::Entries::new(vec![("image/png".to_string(), vec![0x89u8; big_size])]);
+        a.send_clipboard(
+            "key-b",
+            Msg::Clipboard { origin: "a".into(), seq: 8, entries: big_entries },
+            big_size,
+        );
+        assert!(a.send("key-b", Msg::Key { key: 42, pressed: false }));
+        let got_key = wait_for(&rx_b, |e| matches!(e, Event::Net(_, Msg::Key { .. })));
+        assert!(matches!(got_key, Event::Net(from, Msg::Key { key: 42, pressed: false }) if from == "key-a"));
+        assert!(
+            rx_b.rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "large clipboard must not be sent inline over the input session link"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unarranged_peer_dials_circle_when_carrier_enables_dial_unarranged() {
+        struct UnarrangedDialer {
+            dir: PathBuf,
+            me: &'static str,
+            others: &'static [&'static str],
+        }
+        impl Carrier for UnarrangedDialer {
+            fn ring(&self) -> Option<Ring> {
+                ring(self.me, self.others)
+            }
+            fn listen(&self) -> io::Result<UnixListener> {
+                UnixListener::bind(self.dir.join(self.me))
+            }
+            fn connect(&self, machine: &str) -> io::Result<Tunnel> {
+                Ok(Tunnel::direct(UnixStream::connect(self.dir.join(machine))?))
+            }
+            fn retry_every(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn head_start(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn dial_unarranged(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = dir("unarranged-dial");
+        // Omarchy ("a") has the arrangement, Mac ("b") is unarranged and dials out.
+        let (_a, rx_a) = start(&dir, "a", &["b"], &["a", "b"]);
+        let (tx_b, rx_b) = events::channel().unwrap();
+        let config_b = Config::new(Arrangement::default(), ring("b", &["a"]));
+        let _b = Net::start(
+            config_b,
+            tx_b,
+            UnarrangedDialer { dir: dir.clone(), me: "b", others: &["a"] },
+        )
+        .unwrap();
+
+        wait_for(&rx_b, |e| matches!(e, Event::PeerUp(n) if n == "key-a"));
+        wait_for(&rx_a, |e| matches!(e, Event::PeerUp(n) if n == "key-b"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
