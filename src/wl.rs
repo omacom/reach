@@ -791,7 +791,8 @@ impl App {
         }
     }
 
-    /// Type with this layout from now on.
+    /// Type with this layout from now on. Hyprland doesn't tell apps when a keyboard's layout
+    /// changes, only when another keyboard takes over, so each layout gets a keyboard of its own.
     fn set_keymap(&mut self, keymap: Vec<u8>) {
         if keymap.is_empty() {
             return;
@@ -803,13 +804,14 @@ impl App {
                 return;
             }
         };
-        let keyboard = self
-            .vkbd
-            .get_or_insert_with(|| self.g.virtual_keyboard.create_virtual_keyboard(&self.g.seat, &self.qh, ()));
+        self.drop_keyboard();
+        let keyboard = self.g.virtual_keyboard.create_virtual_keyboard(&self.g.seat, &self.qh, ());
         keyboard.keymap(wl_keyboard::KeymapFormat::XkbV1 as u32, fd.as_fd(), size);
+        self.vkbd = Some(keyboard);
     }
 
-    pub fn end_controlled(&mut self) {
+    /// Let go of everything held on the virtual keyboard and take it away.
+    fn drop_keyboard(&mut self) {
         let t = self.now();
         if let Some(k) = self.vkbd.take() {
             for key in self.held_keys.drain() {
@@ -818,6 +820,12 @@ impl App {
             k.modifiers(0, 0, 0, 0);
             k.destroy();
         }
+        self.held_keys.clear();
+    }
+
+    pub fn end_controlled(&mut self) {
+        self.drop_keyboard();
+        let t = self.now();
         if let Some(p) = self.vptr.take() {
             for b in self.held_buttons.drain() {
                 p.button(t, b, wl_pointer::ButtonState::Released);
@@ -825,7 +833,6 @@ impl App {
             p.frame();
             p.destroy();
         }
-        self.held_keys.clear();
         self.held_buttons.clear();
         self.v120 = [0; 2];
     }
