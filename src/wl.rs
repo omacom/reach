@@ -910,6 +910,9 @@ impl App {
             return; // They already have it.
         }
         self.peer_tags.insert(to.clone(), tag.clone());
+        // Empty, to say there's something newer here. A password never follows it, and a big
+        // clipboard takes a while, and what they have must not come back over either.
+        self.send(&to, Msg::Clipboard { origin: tag.origin.clone(), seq: tag.seq, entries: Entries::default() });
 
         if let Some((source, own_tag)) = &self.own
             && *own_tag == tag
@@ -962,6 +965,13 @@ impl App {
     fn receive_clipboard(&mut self, from: &str, tag: Tag, entries: Entries) {
         // A big one takes a while, and something newer from the same machine can overtake it.
         if self.clip_tag.as_ref().is_some_and(|t| t.origin == tag.origin && t.seq > tag.seq) {
+            return;
+        }
+        if entries.is_empty() {
+            // Theirs is newer, so what's here isn't for them.
+            if let Some(ours) = self.clip_tag.clone() {
+                self.peer_tags.insert(from.to_string(), ours);
+            }
             return;
         }
         self.peer_tags.insert(from.to_string(), tag.clone());
