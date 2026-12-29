@@ -462,6 +462,12 @@ impl App {
                     self.send_clipboard(&to, tag, entries);
                 }
             }
+            Event::ClipboardLost { to, tag } => {
+                // They don't have it after all, so the next crossing sends it again.
+                if self.peer_tags.get(&to) == Some(&tag) {
+                    self.peer_tags.remove(&to);
+                }
+            }
             Event::Monitors => self.edges_dirty = true,
             Event::Circle(circle) => {
                 self.circle = circle;
@@ -946,7 +952,9 @@ impl App {
                     Err(e) => info!("couldn't read {mime} from the clipboard: {e}"),
                 }
             }
-            if !entries.is_empty() {
+            if entries.is_empty() {
+                events.send(Event::ClipboardLost { to, tag });
+            } else {
                 events.send(Event::ClipboardRead { to, tag, entries: Arc::new(entries) });
             }
         });
@@ -956,7 +964,7 @@ impl App {
         let Some(net) = &self.net else { return };
         let size = entries.iter().map(|(_, d)| d.len()).sum();
         debug!("sending clipboard ({size} bytes) to {}", self.config.name(to));
-        net.send_clipboard(to, Msg::Clipboard { origin: tag.origin, seq: tag.seq, entries }, size);
+        net.send_clipboard(to, tag, entries, size);
     }
 
     fn receive_clipboard(&mut self, from: &str, tag: Tag, entries: Entries) {

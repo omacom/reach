@@ -17,9 +17,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::clip::Tag;
 use crate::config::Config;
 use crate::events::{Event, EventTx};
-use crate::proto::{Msg, VERSION, read_hello, read_msg, write_msg};
+use crate::proto::{Entries, Msg, VERSION, read_hello, read_msg, write_msg};
 use crate::ring::{Carrier, Tunnel};
 use crate::{debug, info};
 
@@ -124,7 +125,8 @@ impl Net {
 
     /// Send a clipboard. A big one goes over a connection of its own, because everything
     /// on this one waits its turn, and input can't.
-    pub fn send_clipboard(&self, to: &str, clipboard: Msg, size: usize) {
+    pub fn send_clipboard(&self, to: &str, tag: Tag, entries: Entries, size: usize) {
+        let clipboard = Msg::Clipboard { origin: tag.origin.clone(), seq: tag.seq, entries };
         if size <= crate::clip::SMALL {
             self.send(to, clipboard);
             return;
@@ -138,6 +140,7 @@ impl Net {
             });
             if let Err(e) = sent {
                 info!("couldn't send the clipboard to {}: {e}", inner.name(&to));
+                inner.events.send(Event::ClipboardLost { to, tag });
             }
         });
     }
@@ -454,7 +457,7 @@ mod tests {
 
         assert!(a.send("key-b", Msg::Motion { dx: 1.0, dy: 2.0 }));
         let entries = crate::proto::Entries::new(vec![("text/plain;charset=utf-8".to_string(), vec![b'x'; 3 << 20])]);
-        b.send_clipboard("key-a", Msg::Clipboard { origin: "b".into(), seq: 1, entries: entries.clone() }, 3 << 20);
+        b.send_clipboard("key-a", Tag { origin: "b".into(), seq: 1 }, entries.clone(), 3 << 20);
 
         let got = wait_for(&rx_b, |e| matches!(e, Event::Net(..)));
         assert!(matches!(got, Event::Net(from, Msg::Motion { dx: 1.0, dy: 2.0 }) if from == "key-a"));
@@ -462,6 +465,11 @@ mod tests {
         assert!(matches!(got, Event::Net(from, Msg::Clipboard { entries: e, .. }) if from == "key-b" && e == entries));
         assert!(!a.send("nobody", Msg::Frame));
         assert_eq!(a.connected(), ["key-b"]);
+
+        // A clipboard that can't get there is reported, so it's sent again later.
+        std::fs::remove_file(dir.join("b")).unwrap();
+        a.send_clipboard("key-b", Tag { origin: "a".into(), seq: 2 }, entries, 3 << 20);
+        wait_for(&rx_a, |e| matches!(e, Event::ClipboardLost { to, tag } if to == "key-b" && tag.seq == 2));
 
         // Taking b out of a's Circle cuts it off, even mid-connection.
         a.set_config(Config::new(Arrangement::default(), ring("a", &["c"])), true);

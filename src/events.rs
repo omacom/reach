@@ -15,6 +15,8 @@ pub enum Event {
     Net(String, Msg),
     /// Clipboard contents read for sending to a peer.
     ClipboardRead { to: String, tag: Tag, entries: Entries },
+    /// A clipboard on its way to a peer didn't get there.
+    ClipboardLost { to: String, tag: Tag },
     /// Hyprland's monitors changed.
     Monitors,
     /// Something in the config directory changed.
