@@ -57,13 +57,22 @@ impl Layout {
         self.screens.iter().position(|s| s == name)
     }
 
-    pub fn neighbor(&self, of: &str, side: Side) -> Option<&str> {
-        let i = self.index(of)?;
-        let j = match side {
-            Side::Left => i.checked_sub(1)?,
-            Side::Right => i + 1,
+    /// Machines in `side` direction from `of`, nearest first.
+    pub fn neighbors(&self, of: &str, side: Side) -> impl Iterator<Item = &str> {
+        let slice: &[String] = match (self.index(of), side) {
+            (Some(i), Side::Left) => &self.screens[..i],
+            (Some(i), Side::Right) => &self.screens[i + 1..],
+            (None, _) => &[],
         };
-        self.screens.get(j).map(String::as_str)
+        let mut iter = slice.iter().map(String::as_str);
+        std::iter::from_fn(move || match side {
+            Side::Left => iter.next_back(),
+            Side::Right => iter.next(),
+        })
+    }
+
+    pub fn neighbor(&self, of: &str, side: Side) -> Option<&str> {
+        self.neighbors(of, side).next()
     }
 
     /// Which side of `from` the machine `to` is on.
@@ -153,8 +162,16 @@ impl Core {
         self.connected.insert(name.to_string());
     }
 
-    pub fn is_connected(&self, name: &str) -> bool {
-        self.connected.contains(name)
+    /// Nearest connected machine on `side` of this machine.
+    pub fn reachable_neighbor(&self, side: Side) -> Option<&str> {
+        self.layout.neighbors(&self.layout.me, side).find(|&peer| self.connected.contains(peer))
+    }
+
+    /// Nearest reachable machine in `side` direction from `of` (either a connected peer or this machine).
+    fn reachable_from(&self, of: &str, side: Side) -> Option<&str> {
+        self.layout
+            .neighbors(of, side)
+            .find(|&peer| peer != of && (peer == self.layout.me || self.connected.contains(peer)))
     }
 
     pub fn peer_down(&mut self, name: &str, now: Instant) -> Vec<Action> {
@@ -178,14 +195,11 @@ impl Core {
         if self.settle_until.is_some_and(|t| now < t) {
             return vec![];
         }
-        let Some(neighbor) = self.layout.neighbor(&self.layout.me, side).map(str::to_string) else {
+        let Some(neighbor) = self.reachable_neighbor(side).map(str::to_string) else {
             return vec![];
         };
         match &mut self.role {
             Role::Idle => {
-                if !self.connected.contains(&neighbor) {
-                    return vec![];
-                }
                 let session = self.session();
                 self.role = Role::Controlling { target: neighbor.clone(), session };
                 vec![
@@ -271,29 +285,27 @@ impl Core {
                 if target != from || *s != session {
                     return vec![];
                 }
-                if to == self.layout.me {
-                    let Some(side) = self.layout.side_of(&self.layout.me, from) else {
-                        return vec![];
-                    };
+                let Some(dir) = self.layout.side_of(from, &to) else {
+                    return vec![];
+                };
+                let Some(next) = self.reachable_from(from, dir).map(str::to_string) else {
+                    return vec![];
+                };
+                let side = dir.opposite();
+                if next == self.layout.me {
                     self.role = Role::Idle;
                     self.settle(now);
                     return vec![
                         Action::StopCapture,
                         Action::Warp { side, y },
-                        Action::Send { to: from.to_string(), msg: Msg::Leave { session, next: to } },
+                        Action::Send { to: from.to_string(), msg: Msg::Leave { session, next } },
                     ];
                 }
-                if !self.connected.contains(&to) {
-                    return vec![];
-                }
-                let Some(side) = self.layout.side_of(&to, from) else {
-                    return vec![];
-                };
                 let next_session = self.session();
-                self.role = Role::Controlling { target: to.clone(), session: next_session };
+                self.role = Role::Controlling { target: next.clone(), session: next_session };
                 vec![
-                    Action::Send { to: from.to_string(), msg: Msg::Leave { session, next: to.clone() } },
-                    Action::Enter { to, session: next_session, side, y },
+                    Action::Send { to: from.to_string(), msg: Msg::Leave { session, next: next.clone() } },
+                    Action::Enter { to: next, session: next_session, side, y },
                 ]
             }
             _ => vec![],
@@ -423,8 +435,119 @@ mod tests {
 
         let mut a = core("a");
         a.peer_down("b", t0);
+        a.peer_down("c", t0);
         assert!(a.edge(Side::Right, 0.5, t0).is_empty());
         assert!(a.edge(Side::Left, 0.5, t0).is_empty());
+    }
+
+    #[test]
+    fn skips_an_offline_machine_in_the_middle() {
+        let t0 = Instant::now();
+        let (mut a, mut b, mut c) = (core("a"), core("b"), core("c"));
+        let mut log = vec![];
+
+        a.peer_down("b", t0);
+        c.peer_down("b", t0);
+        assert_eq!(a.reachable_neighbor(Side::Right), Some("c"));
+        assert_eq!(c.reachable_neighbor(Side::Left), Some("a"));
+
+        // a crosses past offline b directly onto c.
+        let acts = a.edge(Side::Right, 0.4, later(t0));
+        assert!(acts.contains(&Action::PushClipboard { to: "c".into() }));
+        deliver(&mut [&mut a, &mut b, &mut c], "a", acts, later(t0), &mut log);
+        assert_eq!(a.controlling(), Some("c"));
+        assert_eq!(c.controlled_by(), Some("a"));
+        assert!(log.contains(&"c warp Left".to_string()));
+
+        // c crosses back left directly onto a.
+        let t1 = later(later(t0));
+        let acts = c.edge(Side::Left, 0.6, t1);
+        deliver(&mut [&mut a, &mut b, &mut c], "c", acts, t1, &mut log);
+        assert_eq!(a.role(), &Role::Idle);
+        assert_eq!(c.role(), &Role::Idle);
+        assert!(log.contains(&"a warp Right".to_string()));
+
+        // Once b reconnects, a enters b again.
+        let t2 = later(t1);
+        a.peer_up("b");
+        c.peer_up("b");
+        let acts = a.edge(Side::Right, 0.5, t2);
+        deliver(&mut [&mut a, &mut b, &mut c], "a", acts, t2, &mut log);
+        assert_eq!(a.controlling(), Some("b"));
+        assert_eq!(b.controlled_by(), Some("a"));
+    }
+
+    #[test]
+    fn middle_disconnect_mid_control_does_not_trap_cursor() {
+        let t0 = Instant::now();
+        let (mut a, mut b, mut c) = (core("a"), core("b"), core("c"));
+        let mut log = vec![];
+
+        let acts = a.edge(Side::Right, 0.5, t0);
+        deliver(&mut [&mut a, &mut b, &mut c], "a", acts, t0, &mut log);
+        let t1 = later(t0);
+        let acts = b.edge(Side::Right, 0.5, t1);
+        deliver(&mut [&mut a, &mut b, &mut c], "b", acts, t1, &mut log);
+        assert_eq!(a.controlling(), Some("c"));
+        assert_eq!(c.controlled_by(), Some("a"));
+
+        // b disconnects while a controls c; c still has a reachable left edge back to a.
+        a.peer_down("b", t1);
+        c.peer_down("b", t1);
+        assert_eq!(c.reachable_neighbor(Side::Left), Some("a"));
+
+        let t2 = later(t1);
+        let acts = c.edge(Side::Left, 0.25, t2);
+        deliver(&mut [&mut a, &mut b, &mut c], "c", acts, t2, &mut log);
+        assert_eq!(a.role(), &Role::Idle);
+        assert_eq!(c.role(), &Role::Idle);
+        assert!(log.contains(&"a warp Right".to_string()));
+    }
+
+    #[test]
+    fn cross_skips_peer_controller_is_not_connected_to() {
+        let t0 = Instant::now();
+        let (mut a, mut b, mut c) = (core("a"), core("b"), core("c"));
+        let mut log = vec![];
+
+        // a controls c; b drops on a before c notices, so c still asks to cross to b.
+        let acts = a.edge(Side::Right, 0.5, t0);
+        deliver(&mut [&mut a, &mut b, &mut c], "a", acts, t0, &mut log);
+        let t1 = later(t0);
+        let acts = b.edge(Side::Right, 0.5, t1);
+        deliver(&mut [&mut a, &mut b, &mut c], "b", acts, t1, &mut log);
+        a.peer_down("b", t1);
+
+        let t2 = later(t1);
+        let acts = c.edge(Side::Left, 0.3, t2);
+        assert_eq!(sends(&acts), [("a".to_string(), Msg::Cross { session: 102, to: "b".into(), y: 0.3 })]);
+        deliver(&mut [&mut a, &mut b, &mut c], "c", acts, t2, &mut log);
+        assert_eq!(a.role(), &Role::Idle);
+        assert_eq!(c.role(), &Role::Idle);
+
+        // In a 4-machine row, crossing right from b skips offline c onto d.
+        let layout = Layout { screens: vec!["a".into(), "b".into(), "c".into(), "d".into()], me: "a".into() };
+        let mut a4 = Core::new(layout, 200);
+        a4.peer_up("b");
+        a4.peer_up("d");
+        a4.edge(Side::Right, 0.5, t0);
+        let acts = a4.message("b", Msg::Cross { session: 201, to: "c".into(), y: 0.7 }, later(t0));
+        assert_eq!(a4.controlling(), Some("d"));
+        assert_eq!(
+            sends(&acts),
+            [
+                ("b".to_string(), Msg::Leave { session: 201, next: "d".into() }),
+                ("d".to_string(), Msg::Enter { session: 202, side: Side::Left, y: 0.7, keymap: vec![] }),
+            ]
+        );
+
+        // Crossing toward a side with no connected machine does nothing.
+        let mut a3 = core("a");
+        a3.peer_down("c", t0);
+        a3.edge(Side::Right, 0.5, t0);
+        let acts = a3.message("b", Msg::Cross { session: 101, to: "c".into(), y: 0.5 }, later(t0));
+        assert!(acts.is_empty());
+        assert_eq!(a3.controlling(), Some("b"));
     }
 
     #[test]
