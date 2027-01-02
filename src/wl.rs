@@ -660,9 +660,8 @@ impl App {
             vec![]
         });
         for side in self.core.layout.my_edges() {
-            // No strip toward a machine that isn't there (except when just checking).
-            let neighbor = self.core.layout.neighbor(&self.core.layout.me, side).unwrap_or_default();
-            if self.net.is_some() && !self.core.is_connected(neighbor) {
+            // No strip toward a side with no connected machine (except when just checking).
+            if self.net.is_some() && self.core.reachable_neighbor(side).is_none() {
                 continue;
             }
             let monitor = hypr::edge_monitor(&monitors, side).map(|m| m.name.clone());
