@@ -1085,13 +1085,38 @@ impl Dispatch<WlOutput, u32> for App {
 impl Dispatch<WlSeat, ()> for App {
     fn event(state: &mut Self, seat: &WlSeat, event: wl_seat::Event, _: &(), _: &Connection, qh: &QueueHandle<Self>) {
         let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event else { return };
-        if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
-            let pointer = seat.get_pointer(qh, ());
-            state.relative_pointer = Some(state.g.relative.get_relative_pointer(&pointer, qh, ()));
-            state.pointer = Some(pointer);
+        if caps.contains(wl_seat::Capability::Pointer) {
+            if state.pointer.is_none() {
+                let pointer = seat.get_pointer(qh, ());
+                state.relative_pointer = Some(state.g.relative.get_relative_pointer(&pointer, qh, ()));
+                state.pointer = Some(pointer);
+            }
+        } else if state.pointer.is_some() || state.relative_pointer.is_some() {
+            if state.core.controlling().is_some() {
+                let actions = state.core.release(Instant::now());
+                state.apply(actions);
+            } else if state.capture.is_some() {
+                state.stop_capture();
+            }
+            state.edge_hit = None;
+            if let Some(rp) = state.relative_pointer.take() {
+                rp.destroy();
+            }
+            if let Some(p) = state.pointer.take() {
+                p.release();
+            }
         }
-        if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
-            state.keyboard = Some(seat.get_keyboard(qh, ()));
+        if caps.contains(wl_seat::Capability::Keyboard) {
+            if state.keyboard.is_none() {
+                state.keyboard = Some(seat.get_keyboard(qh, ()));
+            }
+        } else if let Some(k) = state.keyboard.take() {
+            if state.core.controlling().is_some() {
+                state.lost_keyboard();
+            } else {
+                state.held_local.clear();
+            }
+            k.release();
         }
     }
 }
@@ -1311,3 +1336,311 @@ delegate_noop!(App: ZwlrVirtualPointerV1);
 delegate_noop!(App: ZwpVirtualKeyboardManagerV1);
 delegate_noop!(App: ZwpVirtualKeyboardV1);
 delegate_noop!(App: ZwlrDataControlManagerV1);
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::core::Layout;
+
+    fn wl_msg(object_id: u32, opcode: u16, args: &[u32]) -> Vec<u8> {
+        let size = (8 + args.len() * 4) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&object_id.to_ne_bytes());
+        out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+        for w in args {
+            out.extend_from_slice(&w.to_ne_bytes());
+        }
+        out
+    }
+
+    fn wl_global_event(registry_id: u32, name: u32, iface: &str, version: u32) -> Vec<u8> {
+        let bytes = iface.as_bytes();
+        let len_with_nul = (bytes.len() + 1) as u32;
+        let padded = (bytes.len() + 1).div_ceil(4) * 4;
+        let size = (8 + 4 + 4 + padded + 4) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&registry_id.to_ne_bytes());
+        out.extend_from_slice(&(size << 16).to_ne_bytes()); // wl_registry::global opcode = 0
+        out.extend_from_slice(&name.to_ne_bytes());
+        out.extend_from_slice(&len_with_nul.to_ne_bytes());
+        out.extend_from_slice(bytes);
+        out.resize(out.len() + padded - bytes.len(), 0);
+        out.extend_from_slice(&version.to_ne_bytes());
+        out
+    }
+
+    fn read_wire_msg(sock: &mut UnixStream) -> Option<(u32, u16, Vec<u32>)> {
+        let mut hdr = [0u8; 8];
+        match sock.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => return None,
+            Err(e) => panic!("mock Wayland read failed: {e}"),
+        }
+        let obj = u32::from_ne_bytes(hdr[0..4].try_into().unwrap());
+        let word = u32::from_ne_bytes(hdr[4..8].try_into().unwrap());
+        let size = (word >> 16) as usize;
+        let opcode = (word & 0xffff) as u16;
+        let mut body = vec![0u8; size - 8];
+        sock.read_exact(&mut body).unwrap();
+        let args = body.as_chunks::<4>().0.iter().map(|&c| u32::from_ne_bytes(c)).collect();
+        Some((obj, opcode, args))
+    }
+
+    fn decode_wl_bind_new_id(args: &[u32]) -> (u32, u32) {
+        // wl_registry::bind(name: u32, iface: string, version: u32, new_id: u32)
+        let name = args[0];
+        let str_len = args[1] as usize;
+        let str_words = str_len.div_ceil(4);
+        let new_id = args[2 + str_words + 1];
+        (name, new_id)
+    }
+
+    fn drain_requests(sock: &mut UnixStream) -> Vec<(u32, u16, Vec<u32>)> {
+        sock.set_nonblocking(true).unwrap();
+        let mut msgs = vec![];
+        while let Some(m) = read_wire_msg(sock) {
+            msgs.push(m);
+        }
+        sock.set_nonblocking(false).unwrap();
+        msgs
+    }
+
+    fn setup_mock_app() -> (App, EventQueue<App>, UnixStream, u32, u32, u32, u32) {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        server_sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+
+        let globals_spec: &[(u32, &str, u32)] = &[
+            (1, "wl_compositor", 6),
+            (2, "wl_shm", 1),
+            (3, "wl_seat", 8),
+            (4, "zwlr_layer_shell_v1", 4),
+            (5, "zwp_pointer_constraints_v1", 1),
+            (6, "zwp_relative_pointer_manager_v1", 1),
+            (7, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+            (8, "zwlr_virtual_pointer_manager_v1", 2),
+            (9, "zwp_virtual_keyboard_manager_v1", 1),
+        ];
+
+        let (globals, queue) = thread::scope(|s| {
+            let srv = s.spawn(|| {
+                let mut reg_id = 0u32;
+                loop {
+                    let (obj, op, args) = read_wire_msg(&mut server_sock).unwrap();
+                    if obj == 1 && op == 1 {
+                        // wl_display::get_registry
+                        reg_id = args[0];
+                        for &(name, iface, ver) in globals_spec {
+                            server_sock.write_all(&wl_global_event(reg_id, name, iface, ver)).unwrap();
+                        }
+                    } else if obj == 1 && op == 0 {
+                        // wl_display::sync
+                        let cb_id = args[0];
+                        server_sock.write_all(&wl_msg(cb_id, 0, &[0])).unwrap();
+                        server_sock.write_all(&wl_msg(1, 1, &[cb_id])).unwrap();
+                        break;
+                    }
+                }
+                reg_id
+            });
+            let init = registry_queue_init::<App>(&conn).unwrap();
+            let _reg_id = srv.join().unwrap();
+            init
+        });
+
+        let qh = queue.handle();
+        let g = bind_globals(&globals, &qh).unwrap();
+        conn.flush().unwrap();
+
+        let mut seat_id = 0u32;
+        let mut rel_mgr_id = 0u32;
+        let mut constraints_id = 0u32;
+        let mut inhibit_id = 0u32;
+        for (_, op, args) in drain_requests(&mut server_sock) {
+            if op == 0 && args.len() >= 4 {
+                let (name, new_id) = decode_wl_bind_new_id(&args);
+                match name {
+                    3 => seat_id = new_id,
+                    5 => constraints_id = new_id,
+                    6 => rel_mgr_id = new_id,
+                    7 => inhibit_id = new_id,
+                    _ => {}
+                }
+            }
+        }
+        assert_ne!(seat_id, 0);
+        assert_ne!(rel_mgr_id, 0);
+        assert_ne!(constraints_id, 0);
+        assert_ne!(inhibit_id, 0);
+
+        let (events, _rx) = events::channel().unwrap();
+        let config = Config::new(Arrangement::default(), None);
+        let layout = Layout { screens: vec!["me".into(), "peer".into()], me: "me".into() };
+        let app = App {
+            conn,
+            qh,
+            config,
+            core: Core::new(layout, 1),
+            net: None,
+            events,
+            hypr: Hypr::dummy(),
+            started: Instant::now(),
+            outputs: vec![],
+            pointer: None,
+            relative_pointer: None,
+            keyboard: None,
+            keymap: vec![],
+            edges: vec![],
+            edges_dirty: false,
+            next_edge_id: 0,
+            edge_hit: None,
+            enter_serial: 0,
+            capture: None,
+            held_local: HashSet::new(),
+            vptr: None,
+            vkbd: None,
+            held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
+            v120: [0; 2],
+            device: None,
+            selection: None,
+            clip_tag: None,
+            clip_seq: 0,
+            own: None,
+            peer_tags: HashMap::new(),
+            circle: Default::default(),
+            nearby: None,
+            status_written: String::new(),
+            status_dirty: false,
+            g,
+        };
+        (app, queue, server_sock, seat_id, rel_mgr_id, constraints_id, inhibit_id)
+    }
+
+    fn deliver_capabilities(app: &mut App, queue: &mut EventQueue<App>, server_sock: &mut UnixStream, seat_id: u32, caps: u32) {
+        // wl_seat::capabilities event opcode = 0
+        server_sock.write_all(&wl_msg(seat_id, 0, &[caps])).unwrap();
+        if let Some(guard) = app.conn.prepare_read() {
+            guard.read().unwrap();
+        }
+        queue.dispatch_pending(app).unwrap();
+        app.conn.flush().unwrap();
+    }
+
+    #[test]
+    fn seat_capability_loss_releases_devices_and_rebinds_on_replug() {
+        let (mut app, mut queue, mut srv, seat_id, rel_mgr_id, constraints_id, inhibit_id) = setup_mock_app();
+        let ptr_bit = wl_seat::Capability::Pointer.bits();
+        let kbd_bit = wl_seat::Capability::Keyboard.bits();
+
+        // 1. Initial capabilities advertise both pointer and keyboard.
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, ptr_bit | kbd_bit);
+        assert!(app.pointer.is_some());
+        assert!(app.relative_pointer.is_some());
+        assert!(app.keyboard.is_some());
+
+        let reqs = drain_requests(&mut srv);
+        let ptr1 = reqs.iter().find(|(o, op, _)| *o == seat_id && *op == 0).unwrap().2[0];
+        let rptr1 = reqs.iter().find(|(o, op, _)| *o == rel_mgr_id && *op == 1).unwrap().2[0];
+        let kbd1 = reqs.iter().find(|(o, op, _)| *o == seat_id && *op == 1).unwrap().2[0];
+
+        // 2. Start controlling a peer so capture is active with a locked pointer and held key.
+        app.core.peer_up("peer");
+        let surface = app.g.compositor.create_surface(&app.qh, ());
+        let layer = app.g.layer_shell.get_layer_surface(
+            &surface,
+            None,
+            zwlr_layer_shell_v1::Layer::Overlay,
+            "reach".into(),
+            &app.qh,
+            1,
+        );
+        app.edges.push(Edge { id: 1, side: Side::Right, output: None, surface: surface.clone(), layer, buffer: None, size: (1, 100) });
+        app.on_edge(&surface, 99, 50.0);
+        app.held_local.insert(30);
+        app.conn.flush().unwrap();
+        assert_eq!(app.core.controlling(), Some("peer"));
+        assert!(app.capture.is_some());
+
+        let cap_reqs = drain_requests(&mut srv);
+        let lock_id = cap_reqs.iter().find(|(o, op, _)| *o == constraints_id && *op == 1).unwrap().2[0];
+        let inh_id = cap_reqs.iter().find(|(o, op, _)| *o == inhibit_id && *op == 1).unwrap().2[0];
+
+        // 3. Pointer capability disappears while controlling: release control & capture before pointer teardown.
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, kbd_bit);
+        assert!(app.core.controlling().is_none());
+        assert!(app.capture.is_none());
+        assert!(app.pointer.is_none());
+        assert!(app.relative_pointer.is_none());
+        assert!(app.edge_hit.is_none());
+        assert!(app.held_local.is_empty());
+        assert!(app.keyboard.is_some());
+
+        let drop_reqs = drain_requests(&mut srv);
+        let pos_lock = drop_reqs.iter().position(|(o, op, _)| *o == lock_id && *op == 0).unwrap();
+        let pos_inh = drop_reqs.iter().position(|(o, op, _)| *o == inh_id && *op == 0).unwrap();
+        let pos_rptr = drop_reqs.iter().position(|(o, op, _)| *o == rptr1 && *op == 0).unwrap();
+        let pos_ptr = drop_reqs.iter().position(|(o, op, _)| *o == ptr1 && *op == 1).unwrap();
+        assert!(pos_lock < pos_ptr && pos_inh < pos_ptr);
+        assert!(pos_rptr < pos_ptr);
+        assert!(!drop_reqs.iter().any(|(o, _, _)| *o == kbd1));
+
+        // 4. Pointer capability returns: fresh wl_pointer and relative_pointer are bound, keyboard untouched.
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, ptr_bit | kbd_bit);
+        assert!(app.pointer.is_some());
+        assert!(app.relative_pointer.is_some());
+        assert!(app.keyboard.is_some());
+
+        let rebind_reqs = drain_requests(&mut srv);
+        let ptr2 = rebind_reqs.iter().find(|(o, op, _)| *o == seat_id && *op == 0).unwrap().2[0];
+        let rptr2 = rebind_reqs.iter().find(|(o, op, _)| *o == rel_mgr_id && *op == 1).unwrap().2[0];
+        assert_ne!(ptr2, ptr1);
+        assert_ne!(rptr2, rptr1);
+        assert!(!rebind_reqs.iter().any(|(o, op, _)| *o == seat_id && *op == 1));
+
+        // 5. Keyboard capability disappears while controlling: held keys clear and wl_keyboard is released.
+        app.core = Core::new(Layout { screens: vec!["me".into(), "peer".into()], me: "me".into() }, 2);
+        app.core.peer_up("peer");
+        app.on_edge(&surface, 100, 50.0);
+        app.held_local.insert(42);
+        app.conn.flush().unwrap();
+        let _ = drain_requests(&mut srv);
+        assert_eq!(app.core.controlling(), Some("peer"));
+
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, ptr_bit);
+        assert!(app.keyboard.is_none());
+        assert!(app.held_local.is_empty());
+        assert_eq!(app.core.controlling(), Some("peer"));
+        assert!(app.pointer.is_some());
+
+        let kbd_drop = drain_requests(&mut srv);
+        assert!(kbd_drop.iter().any(|(o, op, _)| *o == kbd1 && *op == 0));
+
+        // 6. Keyboard capability returns: fresh wl_keyboard is bound without touching pointer.
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, ptr_bit | kbd_bit);
+        assert!(app.keyboard.is_some());
+        let kbd_rebind = drain_requests(&mut srv);
+        let kbd2 = kbd_rebind.iter().find(|(o, op, _)| *o == seat_id && *op == 1).unwrap().2[0];
+        assert_ne!(kbd2, kbd1);
+        assert!(!kbd_rebind.iter().any(|(o, op, _)| *o == seat_id && *op == 0));
+
+        // 7. Simultaneous pointer and keyboard loss (e.g. dock/KVM unplug) while controlling.
+        app.held_local.insert(42);
+        deliver_capabilities(&mut app, &mut queue, &mut srv, seat_id, 0);
+        assert!(app.core.controlling().is_none());
+        assert!(app.capture.is_none());
+        assert!(app.pointer.is_none());
+        assert!(app.relative_pointer.is_none());
+        assert!(app.keyboard.is_none());
+        assert!(app.held_local.is_empty());
+
+        let all_drop = drain_requests(&mut srv);
+        assert!(all_drop.iter().any(|(o, op, _)| *o == rptr2 && *op == 0));
+        assert!(all_drop.iter().any(|(o, op, _)| *o == ptr2 && *op == 1));
+        assert!(all_drop.iter().any(|(o, op, _)| *o == kbd2 && *op == 0));
+    }
+}

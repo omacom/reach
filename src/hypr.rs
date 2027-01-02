@@ -45,6 +45,11 @@ pub struct Hypr {
 }
 
 impl Hypr {
+    #[cfg(test)]
+    pub fn dummy() -> Hypr {
+        Hypr { dir: PathBuf::new() }
+    }
+
     pub fn locate() -> io::Result<Hypr> {
         let runtime = PathBuf::from(
             std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| io::Error::other("XDG_RUNTIME_DIR isn't set"))?,
